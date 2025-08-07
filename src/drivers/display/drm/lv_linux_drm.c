@@ -37,14 +37,14 @@
  *      DEFINES
  *********************/
 #if LV_COLOR_DEPTH == 32
-    #define DRM_FOURCC DRM_FORMAT_XRGB8888
+    #define DRM_FOURCC DRM_FORMAT_ARGB8888
 #elif LV_COLOR_DEPTH == 16
     #define DRM_FOURCC DRM_FORMAT_RGB565
 #else
     #error LV_COLOR_DEPTH not supported
 #endif
 
-#define BUFFER_CNT 2
+#define BUFFER_CNT 3
 
 /**********************
  *      TYPEDEFS
@@ -247,6 +247,7 @@ void lv_linux_drm_set_file(lv_display_t * disp, const char * file, int64_t conne
     if(width) {
         lv_display_set_dpi(disp, DIV_ROUND_UP(hor_res * 25400, width * 1000));
     }
+    lv_display_set_color_format(disp, LV_COLOR_FORMAT_ARGB8888_PREMULTIPLIED);
 
     LV_LOG_INFO("Resolution is set to %" LV_PRId32 "x%" LV_PRId32 " at %" LV_PRId32 "dpi",
                 hor_res, ver_res, lv_display_get_dpi(disp));
@@ -491,15 +492,7 @@ static int drm_dmabuf_set_plane(drm_dev_t * drm_dev, drm_buffer_t * buf)
 static int find_plane(drm_dev_t * drm_dev, unsigned int fourcc, uint32_t * plane_id, uint32_t crtc_id,
                       uint32_t crtc_idx)
 {
-    LV_UNUSED(crtc_id);
-    drmModePlaneResPtr planes;
-    drmModePlanePtr plane;
-    unsigned int i;
-    unsigned int j;
-    int ret = 0;
-    unsigned int format = fourcc;
-
-    planes = drmModeGetPlaneResources(drm_dev->fd);
+    drmModePlaneResPtr planes = drmModeGetPlaneResources(drm_dev->fd);
     if(!planes) {
         LV_LOG_ERROR("drmModeGetPlaneResources failed");
         return -1;
@@ -507,42 +500,86 @@ static int find_plane(drm_dev_t * drm_dev, unsigned int fourcc, uint32_t * plane
 
     LV_LOG_TRACE("drm: found planes %u", planes->count_planes);
 
-    for(i = 0; i < planes->count_planes; ++i) {
-        plane = drmModeGetPlane(drm_dev->fd, planes->planes[i]);
-        if(!plane) {
-            LV_LOG_ERROR("drmModeGetPlane failed: %s", strerror(errno));
-            break;
+    const uint32_t preferred_plane_id = 38; // Overlay plane known to be ideal
+
+    for(unsigned i = 0; i < planes->count_planes; ++i) {
+        drmModePlanePtr plane = drmModeGetPlane(drm_dev->fd, planes->planes[i]);
+        if(!plane) continue;
+
+        if(plane->plane_id != preferred_plane_id) {
+            drmModeFreePlane(plane);
+            continue;
         }
 
         if(!(plane->possible_crtcs & (1 << crtc_idx))) {
             drmModeFreePlane(plane);
+            LV_LOG_WARN("preferred plane found but incompatible CRTC");
             continue;
         }
 
-        for(j = 0; j < plane->count_formats; ++j) {
-            if(plane->formats[j] == format)
-                break;
+        for (unsigned j = 0; j < plane->count_formats; ++j) {
+            if (plane->formats[j] == fourcc) {
+                *plane_id = plane->plane_id;
+
+                drmModeObjectPropertiesPtr props = drmModeObjectGetProperties(drm_dev->fd, plane->plane_id, DRM_MODE_OBJECT_PLANE);
+                if (props) {
+                    for (unsigned k = 0; k < props->count_props; k++) {
+                        drmModePropertyPtr prop = drmModeGetProperty(drm_dev->fd, props->props[k]);
+                        if (prop) {
+                            if (strcmp(prop->name, "alpha") == 0) {
+                                uint64_t alpha_val = 65535; // fully opaque
+
+                                int ret = drmModeObjectSetProperty(
+                                    drm_dev->fd,
+                                    plane->plane_id,
+                                    DRM_MODE_OBJECT_PLANE,
+                                    props->props[k],
+                                    alpha_val
+                                );
+                                if (ret != 0) {
+                                    LV_LOG_WARN("Failed to set alpha on plane %d: %s", plane->plane_id, strerror(errno));
+                                } else {
+                                    LV_LOG_WARN("Set alpha = %lu on plane %d", alpha_val, plane->plane_id);
+                                }
+                            }
+
+                            if (strcmp(prop->name, "pixel blend mode") == 0) {
+                                uint64_t blend_mode = 1; // 1 = Coverage (straight alpha)
+
+                                int ret = drmModeObjectSetProperty(
+                                    drm_dev->fd,
+                                    plane->plane_id,
+                                    DRM_MODE_OBJECT_PLANE,
+                                    props->props[k],
+                                    1
+                                );
+                                if (ret != 0) {
+                                    LV_LOG_WARN("Failed to set pixel blend mode on plane %d: %s", plane->plane_id, strerror(errno));
+                                } else {
+                                    LV_LOG_WARN("Set pixel blend mode = %lu (Coverage) on plane %d", 1, plane->plane_id);
+                                }
+                            }
+
+                            drmModeFreeProperty(prop);
+                        }
+                    }
+                    drmModeFreeObjectProperties(props);
+                }
+
+                drmModeFreePlane(plane);
+                drmModeFreePlaneResources(planes);
+                LV_LOG_WARN("Selected preferred overlay plane %d", *plane_id);
+                return 0;
+            }
         }
 
-        if(j == plane->count_formats) {
-            drmModeFreePlane(plane);
-            continue;
-        }
-
-        *plane_id = plane->plane_id;
         drmModeFreePlane(plane);
-
-        LV_LOG_TRACE("found plane %d", *plane_id);
-
-        break;
+        LV_LOG_WARN("preferred plane found but doesn't support format");
     }
 
-    if(i == planes->count_planes)
-        ret = -1;
-
+    LV_LOG_ERROR("Preferred overlay plane %d not usable for format 0x%X", preferred_plane_id, fourcc);
     drmModeFreePlaneResources(planes);
-
-    return ret;
+    return -1;
 }
 
 static int drm_find_connector(drm_dev_t * drm_dev, int64_t connector_id)
